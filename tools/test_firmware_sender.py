@@ -1,0 +1,139 @@
+"""
+test_firmware_sender.py - Tests the sender against a fake bootloader (no board needed).
+
+Run from the tools/ folder:
+    python test_firmware_sender.py
+"""
+import os
+import struct
+
+from firmware_sender import BootloaderError, send_firmware
+
+
+class FakeBoard:
+    """Pretends to be the bootloader on the other end of the serial port.
+
+    Follows the team protocol: expects "BOOT" + length, replies 'R', then 'A'
+    after each 256-byte chunk (the last chunk may be shorter), then 'D'.
+    """
+
+    def __init__(self, chunk_size=256, error_on_chunk=None, never_ready=False):
+        self.chunk_size = chunk_size
+        self.error_on_chunk = error_on_chunk  # reply 'E' instead of 'A' on this chunk number
+        self.never_ready = never_ready        # never send 'R' (simulates a dead board)
+        self.incoming = bytearray()
+        self.outgoing = bytearray()
+        self.received = bytearray()           # the firmware bytes the "board" got
+        self.length = None
+        self.chunks = 0
+        self.dead = False
+
+    # --- the parts of pyserial's interface that the sender uses ---
+    def write(self, data):
+        self.incoming += data
+        self._process()
+        return len(data)
+
+    def read(self, n=1):
+        out = bytes(self.outgoing[:n])
+        del self.outgoing[:n]
+        return out
+
+    def flush(self):
+        pass
+
+    def reset_input_buffer(self):
+        self.outgoing.clear()
+
+    # --- fake bootloader logic ---
+    def _process(self):
+        if self.dead:
+            return
+        if self.length is None:
+            if len(self.incoming) < 8:
+                return
+            assert bytes(self.incoming[:4]) == b"BOOT", "header must start with BOOT"
+            self.length = struct.unpack("<I", self.incoming[4:8])[0]
+            del self.incoming[:8]
+            if self.never_ready:
+                self.dead = True
+                return
+            self.outgoing += b"R"
+        while True:
+            remaining = self.length - len(self.received)
+            want = min(self.chunk_size, remaining)
+            if want == 0 or len(self.incoming) < want:
+                return
+            self.received += self.incoming[:want]
+            del self.incoming[:want]
+            self.chunks += 1
+            if self.chunks == self.error_on_chunk:
+                self.outgoing += b"E"
+                self.dead = True
+                return
+            self.outgoing += b"A"
+            if len(self.received) == self.length:
+                self.outgoing += b"D"
+
+
+FAST = dict(ready_timeout=0.3, ack_timeout=0.3, done_timeout=0.3, show_progress=False)
+
+
+def test_odd_size_image():
+    data = os.urandom(1000)  # not a multiple of 256 or of 8
+    board = FakeBoard()
+    send_firmware(board, data, **FAST)
+    assert bytes(board.received) == data
+    assert board.chunks == 4  # 256 + 256 + 256 + 232
+
+
+def test_exact_multiple_of_chunk():
+    data = os.urandom(512)
+    board = FakeBoard()
+    send_firmware(board, data, **FAST)
+    assert bytes(board.received) == data
+    assert board.chunks == 2
+
+
+def test_realistic_size():
+    data = os.urandom(5 * 1024 + 37)  # about the size of the blink app
+    board = FakeBoard()
+    send_firmware(board, data, **FAST)
+    assert bytes(board.received) == data
+
+
+def test_board_reports_error():
+    board = FakeBoard(error_on_chunk=2)
+    try:
+        send_firmware(board, os.urandom(1000), **FAST)
+    except BootloaderError as e:
+        assert "'E'" in str(e) and "chunk 2" in str(e)
+    else:
+        raise AssertionError("expected BootloaderError")
+
+
+def test_board_never_ready():
+    board = FakeBoard(never_ready=True)
+    try:
+        send_firmware(board, os.urandom(100), **FAST)
+    except BootloaderError as e:
+        assert "'R'" in str(e)
+    else:
+        raise AssertionError("expected BootloaderError")
+
+
+def test_empty_file_rejected():
+    try:
+        send_firmware(FakeBoard(), b"", **FAST)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("expected ValueError")
+
+
+if __name__ == "__main__":
+    tests = [f for name, f in sorted(globals().items()) if name.startswith("test_")]
+    for t in tests:
+        t()
+        print(f"PASS  {t.__name__}")
+    print(f"\nAll {len(tests)} tests passed.")
