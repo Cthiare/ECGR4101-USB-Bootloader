@@ -52,10 +52,43 @@ static void rx_flush(void) {
     rx_overflow = false;
 }
 
+static void send_reply(uint8_t *b) {
+    uint32_t start = HAL_GetTick();
+    while (CDC_Transmit_FS(b, 1) == USBD_BUSY) {
+        if ((HAL_GetTick() - start) > 100U) {
+            break;
+        }
+    }
+}
 
-void Bootloader_Init(void)
-{
-    /* TODO (Person 2): reset ring buffer and state machine to IDLE */
+static void reset_state(void) {
+    state          = ST_IDLE;
+    magic_idx      = 0;
+    len_idx        = 0;
+    image_len      = 0;
+    bytes_received = 0;
+    chunk_bytes    = 0;
+}
+
+static void fail(void) {
+    HAL_FLASH_Lock();
+    send_reply(&reply_E);
+    rx_flush();
+    reset_state();
+}
+
+static bool timed_out(void) {
+    return (HAL_GetTick() - last_rx_tick) > RX_TIMEOUT_MS;
+}
+
+
+
+
+void Bootloader_Init(void) {
+    rx_head = 0;
+    rx_tail = 0;
+    rx_overflow = false;
+    reset_state();
 }
 
 void Bootloader_Process(void)
@@ -63,11 +96,18 @@ void Bootloader_Process(void)
     /* TODO (Person 2): IDLE -> GOT_MAGIC -> GOT_LENGTH -> ERASING -> RECEIVING -> DONE */
 }
 
-void Bootloader_RxBytes(const uint8_t *data, uint32_t len)
-{
-    (void)data;
-    (void)len;
+void Bootloader_RxBytes(const uint8_t *data, uint32_t len) {
     /* TODO (Person 2): push bytes into ring buffer */
+    for (uint32_t i = 0; i < len; i++) {
+        uint32_t head = rx_head;
+        if ((head - rx_tail) >= RX_BUF_SIZE) {
+            rx_overflow = true;    /* Process() reports 'E' */
+            return;
+        }
+        rx_buf[head & RX_BUF_MASK] = data[i];
+        __DMB();                   /* byte must land before head moves */
+        rx_head = head + 1U;
+    }
 }
 
 bool Bootloader_IsBusy(void)
