@@ -170,7 +170,7 @@ void Bootloader_Process(void)
                 }
 
                 uint32_t n = 0;
-                while ((n < want) && rx_pop(&batcfh[n])) {
+                while ((n < want) && rx_pop(&batch[n])) {
                     n++;
                 }
                 if (n == 0U) {
