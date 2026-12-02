@@ -94,6 +94,121 @@ void Bootloader_Init(void) {
 void Bootloader_Process(void)
 {
     /* TODO (Person 2): IDLE -> GOT_MAGIC -> GOT_LENGTH -> ERASING -> RECEIVING -> DONE */
+
+    uint8_t b;
+
+    if (rx_overflow) {
+        fail();
+        return;
+    }
+
+    switch (state) {
+        case ST_IDLE:
+        case ST_DONE: // scan for "BOOT." A DONE board can accept another update
+            while (rx_pop(&b)) {
+                if (b == MAGIC[magic_idx]) {
+                    if (++magic_idx == MAGIC_LEN) {
+                        magic_idx = 0;
+                        len_idx = 0;
+                        last_rx_tick = HAL_GetTick();
+                        state = ST_GOT_MAGIC;
+                        break;
+                    }
+                } else {
+                    magic_idx = (b == MAGIC[0]) ? 1U: 0U;
+                }
+            }
+            break;
+
+        case ST_GOT_MAGIC:
+            while((len_idx < 4U) && rx_pop(&b)) {
+                len_bytes[len_idx++] = b;
+                last_rx_tick = HAL_GetTick();
+            }
+            if (len_idx == 4U) {
+                image_len = (uint32_t)len_bytes[0]
+                      | ((uint32_t)len_bytes[1] << 8)
+                      | ((uint32_t)len_bytes[2] << 16)
+                      | ((uint32_t)len_bytes[3] << 24);
+            state = ST_GOT_LENGTH;
+            } else if (timed_out()) {
+                fail();
+            }
+            break;
+
+        case ST_GOT_LENGTH:
+            if ((image_len == 0U) || (image_len > APP_MAX_SIZE)) {
+                fail();
+            } else {
+                state = ST_ERASING;
+            }
+            break;
+
+        case ST_ERASING:
+        /* Person 3's driver erases Bank 1 pages 32-255 + Bank 2 pages 0-255
+         * and resets its write pointer to 0x08010000. */
+            if (FlashIF_EraseApp() != HAL_OK) {
+                fail();
+                break;
+            }
+            bytes_received = 0;
+            chunk_bytes    = 0;
+            last_rx_tick   = HAL_GetTick();
+            state          = ST_RECEIVING;
+            send_reply(&reply_R);              /* PC may start sending now */
+            break;
+
+        case ST_RECEIVING: {
+            uint8_t batch[64];
+            while (bytes_received < image_len) { // never read past the end of current chunk, the 'A' for each chunk goes out at exactly the right moment
+                uint32_t want = image_len - bytes_received;
+                if (want > (CHUNK_SIZE - chunk_bytes)) {
+                    want = CHUNK_SIZE - chunk_bytes;
+                }
+                if (want > sizeof(batch)) {
+                    want = sizeof(batch);
+                }
+
+                uint32_t n = 0;
+                while ((n < want) && rx_pop(&batcfh[n])) {
+                    n++;
+                }
+                if (n == 0U) {
+                    break; // nothing buffered yet
+                }
+                last_rx_tick = HAL_GetTick();
+
+                if (FlashIF_Write(batch, n) != HAL_OK) {
+                    fail();
+                    return;
+                }
+                bytes_received += n;
+                chunk_bytes += n;
+
+                if (bytes_received == image_len) { // pads the partial double work with 0xFF and locks
+                    if (FlashIF_Finish() != HAL_OK) {
+                        fail();
+                        return;
+                    }
+                    send_reply(&reply_A); // ACK for the final chunk
+                    send_reply(&reply_D);
+                    state = ST_DONE;
+                    return;
+                }
+                if (chunk_bytes == CHUNK_SIZE) {
+                    chunk_bytes = 0;
+                    send_reply(&reply_A);
+                }
+            }
+            if (timed_out()) {
+                fail();
+            }
+            break;
+        }
+        default:
+        reset_state();
+        break;
+    }    
 }
 
 void Bootloader_RxBytes(const uint8_t *data, uint32_t len) {
