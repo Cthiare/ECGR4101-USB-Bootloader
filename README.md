@@ -1,6 +1,6 @@
 # Lab 3 — USB Bootloader (NUCLEO-L496ZG-P)
 
-**Demo video:** _TODO: [YouTube (unlisted) link_](https://youtu.be/vfivcHcZRow)]
+**Demo video:** _TODO: [YouTube (unlisted) link_](https://youtu.be/vfivcHcZRow)
 
 **Team:** Cheikh Thiare (setup, button + jump) · Mike Mallare (USB receive) · Eric Volotao (flash driver) · Grecia Villarreal(Python sender)
 
