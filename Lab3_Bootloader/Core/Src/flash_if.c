@@ -100,7 +100,7 @@ HAL_StatusTypeDef FlashIF_Finish(void)
 }
 
 // standard CRC32, matches zlib.crc32 in Python
-static uint32_t crc32_calc(const uint8_t *p, uint32_t len)
+uint32_t FlashIF_Crc32(const uint8_t *p, uint32_t len)
 {
     uint32_t crc = 0xFFFFFFFFUL;
 
@@ -115,7 +115,7 @@ static uint32_t crc32_calc(const uint8_t *p, uint32_t len)
 
 HAL_StatusTypeDef FlashIF_Verify(uint32_t len, uint32_t expected_crc)
 {
-    if (crc32_calc((const uint8_t *)APP_START, len) == expected_crc) {
+    if (FlashIF_Crc32((const uint8_t *)APP_START, len) == expected_crc) {
         return HAL_OK;
     }
 
