@@ -19,6 +19,7 @@ Requires: pip install pyserial
 """
 import argparse
 import struct
+import zlib
 import sys
 import time
 from pathlib import Path
@@ -74,7 +75,7 @@ def send_firmware(ser, data, chunk_size=CHUNK_SIZE, ready_timeout=READY_TIMEOUT,
         ser.reset_input_buffer()
 
     # 1. Start marker + 4-byte little-endian length
-    ser.write(START_MARKER + struct.pack("<I", len(data)))
+        ser.write(START_MARKER + struct.pack("<II", len(data), zlib.crc32(data)))
     ser.flush()
     if show_progress:
         print(f"Sent BOOT + length ({len(data)} bytes). Waiting for the board to erase flash...")

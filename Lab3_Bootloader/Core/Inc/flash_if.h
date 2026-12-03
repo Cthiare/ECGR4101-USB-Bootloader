@@ -1,6 +1,6 @@
 /**
  * flash_if.h - Application flash erase/program interface (Requirement 2)
- * Owner: Person 3
+ * Owner: Eric Volotao
  *
  * DO NOT change these signatures without telling the team - Person 2's
  * bootloader.c calls them.
@@ -21,5 +21,9 @@ HAL_StatusTypeDef FlashIF_Write(const uint8_t *data, uint32_t len);
 
 /* Pad any leftover (<8) bytes with 0xFF, program them, and lock flash. */
 HAL_StatusTypeDef FlashIF_Finish(void);
+
+/* CRC32 of the written image (same as Python's zlib.crc32).
+ * On mismatch, erases the app's first page so it won't be launched. */
+HAL_StatusTypeDef FlashIF_Verify(uint32_t len, uint32_t expected_crc);
 
 #endif /* FLASH_IF_H */
