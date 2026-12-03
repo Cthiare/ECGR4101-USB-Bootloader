@@ -98,3 +98,39 @@ HAL_StatusTypeDef FlashIF_Finish(void)
     HAL_FLASH_Lock();
     return status;
 }
+
+// standard CRC32, matches zlib.crc32 in Python
+static uint32_t crc32_calc(const uint8_t *p, uint32_t len)
+{
+    uint32_t crc = 0xFFFFFFFFUL;
+
+    for (uint32_t i = 0; i < len; i++) {
+        crc ^= p[i];
+        for (int b = 0; b < 8; b++) {
+            crc = (crc & 1U) ? (crc >> 1) ^ 0xEDB88320UL : (crc >> 1);
+        }
+    }
+    return ~crc;
+}
+
+HAL_StatusTypeDef FlashIF_Verify(uint32_t len, uint32_t expected_crc)
+{
+    if (crc32_calc((const uint8_t *)APP_START, len) == expected_crc) {
+        return HAL_OK;
+    }
+
+    // bad image: wipe its vector table so the bootloader refuses to jump
+    FLASH_EraseInitTypeDef erase = {0};
+    uint32_t page_err = 0;
+
+    HAL_FLASH_Unlock();
+    __HAL_FLASH_CLEAR_FLAG(FLASH_FLAG_ALL_ERRORS);
+    erase.TypeErase = FLASH_TYPEERASE_PAGES;
+    erase.Banks     = FLASH_BANK_1;
+    erase.Page      = 32;
+    erase.NbPages   = 1;
+    HAL_FLASHEx_Erase(&erase, &page_err);
+    HAL_FLASH_Lock();
+
+    return HAL_ERROR;
+}
