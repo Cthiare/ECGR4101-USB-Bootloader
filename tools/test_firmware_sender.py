@@ -50,11 +50,11 @@ class FakeBoard:
         if self.dead:
             return
         if self.length is None:
-            if len(self.incoming) < 8:
+            if len(self.incoming) < 12:
                 return
             assert bytes(self.incoming[:4]) == b"BOOT", "header must start with BOOT"
             self.length = struct.unpack("<I", self.incoming[4:8])[0]
-            del self.incoming[:8]
+            del self.incoming[:12]
             if self.never_ready:
                 self.dead = True
                 return
