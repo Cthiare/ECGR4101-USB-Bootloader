@@ -35,7 +35,7 @@ typedef enum{ST_IDLE, ST_GOT_MAGIC, ST_GOT_LENGTH, ST_ERASING, ST_RECEIVING, ST_
 
 static volatile bl_state_t state;
 static uint32_t magic_idx;
-static uint8_t  len_bytes[8];           // length + CRC
+static uint8_t  len_bytes[20];          // length + CRC + nonce
 static uint32_t len_idx;
 static uint32_t image_len;
 static uint32_t image_crc;              // image CRC
@@ -185,19 +185,21 @@ void Bootloader_Process(void)
             break;
 
         case ST_GOT_MAGIC:
-            while((len_idx < 8U) && rx_pop(&b)) {
+            while((len_idx < 20U) && rx_pop(&b)) {
                 len_bytes[len_idx++] = b;
                 last_rx_tick = HAL_GetTick();
             }
-            if (len_idx == 8U) {
+            if (len_idx == 20U) {
+                FlashIF_StartDecrypt(&len_bytes[8]);  // initialize decryption
                 image_len = (uint32_t)len_bytes[0]
                       | ((uint32_t)len_bytes[1] << 8)
                       | ((uint32_t)len_bytes[2] << 16)
                       | ((uint32_t)len_bytes[3] << 24);
-                image_crc = (uint32_t)len_bytes[4]
+                                image_crc = (uint32_t)len_bytes[4]
                       | ((uint32_t)len_bytes[5] << 8)
                       | ((uint32_t)len_bytes[6] << 16)
                       | ((uint32_t)len_bytes[7] << 24);
+                FlashIF_StartDecrypt(&len_bytes[8]);   // bytes 8-19: nonce
                 state = ST_GOT_LENGTH;
             } else if (timed_out()) {
                 fail();
