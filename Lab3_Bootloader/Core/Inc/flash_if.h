@@ -15,6 +15,9 @@
  * Takes ~10 s. Leaves the write pointer at 0x08010000. */
 HAL_StatusTypeDef FlashIF_EraseApp(void);
 
+/* Set up ChaCha20 with this update's 12-byte nonce. Call before the first Write. */
+void FlashIF_StartDecrypt(const uint8_t nonce[12]);
+
 /* Append len bytes to the image. Buffers into 8-byte double words and
  * programs each one as soon as it is full. */
 HAL_StatusTypeDef FlashIF_Write(const uint8_t *data, uint32_t len);
