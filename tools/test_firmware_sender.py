@@ -8,14 +8,17 @@ import os
 import struct
 import zlib
 
-from firmware_sender import BootloaderError, send_firmware
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms
+
+from firmware_sender import KEY, BootloaderError, send_firmware
 
 
 class FakeBoard:
     """Pretends to be the bootloader on the other end of the serial port.
 
-    Follows the team protocol: expects "BOOT" + length + CRC, replies 'R', then for
-    each chunk frame 'A' (or 'N' if its CRC is wrong), then 'D'.
+    Follows the team protocol: expects "BOOT" + length + CRC + nonce, replies 'R',
+    then for each chunk frame 'A' (or 'N' if its CRC is wrong), then 'D'.
+    Decrypts like the real board, so `received` is the plain image.
     """
 
     def __init__(self, chunk_size=256, error_on_chunk=None, never_ready=False):
@@ -52,11 +55,13 @@ class FakeBoard:
         if self.dead:
             return
         if self.length is None:
-            if len(self.incoming) < 12:
+            if len(self.incoming) < 24:
                 return
             assert bytes(self.incoming[:4]) == b"BOOT", "header must start with BOOT"
-            self.length = struct.unpack("<I", self.incoming[4:8])[0]
-            del self.incoming[:12]
+            self.length, self.image_crc = struct.unpack("<II", self.incoming[4:12])
+            nonce = bytes(self.incoming[12:24])
+            self.decryptor = Cipher(algorithms.ChaCha20(KEY, bytes(4) + nonce), mode=None).decryptor()
+            del self.incoming[:24]
             if self.never_ready:
                 self.dead = True
                 return
@@ -74,7 +79,7 @@ class FakeBoard:
                 self.naks += 1
                 self.outgoing += b"N"
                 continue
-            self.received += payload
+            self.received += self.decryptor.update(payload)
             self.chunks += 1
             if self.chunks == self.error_on_chunk:
                 self.outgoing += b"E"
@@ -82,7 +87,8 @@ class FakeBoard:
                 return
             self.outgoing += b"A"
             if len(self.received) == self.length:
-                self.outgoing += b"D"
+                ok = zlib.crc32(bytes(self.received)) == self.image_crc
+                self.outgoing += b"D" if ok else b"E"
 
 
 FAST = dict(ready_timeout=0.3, ack_timeout=0.3, done_timeout=0.3, show_progress=False)
@@ -127,6 +133,27 @@ def test_retry_after_bad_chunk():
     send_firmware(board, data, corrupt_chunk=2, **FAST)
     assert board.naks == 1
     assert bytes(board.received) == data
+
+
+def test_image_is_encrypted_on_the_wire():
+    data = bytes(1000)  # all zeros, easy to spot if it went out plain
+    board = FakeBoard()
+    sent = bytearray()
+    real_write = board.write
+    board.write = lambda d: (sent.extend(d), real_write(d))[1]
+    send_firmware(board, data, **FAST)
+    assert bytes(board.received) == data
+    assert bytes(16) not in bytes(sent[24:])
+
+
+def test_bad_image_crc_rejected():
+    board = FakeBoard()
+    try:
+        send_firmware(board, os.urandom(1000), bad_image_crc=True, **FAST)
+    except BootloaderError as e:
+        assert "'E'" in str(e)
+    else:
+        raise AssertionError("expected BootloaderError")
 
 
 def test_board_never_ready():
