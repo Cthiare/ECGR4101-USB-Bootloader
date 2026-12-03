@@ -6,6 +6,7 @@ Run from the tools/ folder:
 """
 import os
 import struct
+import zlib
 
 from firmware_sender import BootloaderError, send_firmware
 
@@ -13,8 +14,8 @@ from firmware_sender import BootloaderError, send_firmware
 class FakeBoard:
     """Pretends to be the bootloader on the other end of the serial port.
 
-    Follows the team protocol: expects "BOOT" + length, replies 'R', then 'A'
-    after each 256-byte chunk (the last chunk may be shorter), then 'D'.
+    Follows the team protocol: expects "BOOT" + length + CRC, replies 'R', then for
+    each chunk frame 'A' (or 'N' if its CRC is wrong), then 'D'.
     """
 
     def __init__(self, chunk_size=256, error_on_chunk=None, never_ready=False):
@@ -26,6 +27,7 @@ class FakeBoard:
         self.received = bytearray()           # the firmware bytes the "board" got
         self.length = None
         self.chunks = 0
+        self.naks = 0
         self.dead = False
 
     # --- the parts of pyserial's interface that the sender uses ---
@@ -60,12 +62,19 @@ class FakeBoard:
                 return
             self.outgoing += b"R"
         while True:
-            remaining = self.length - len(self.received)
-            want = min(self.chunk_size, remaining)
-            if want == 0 or len(self.incoming) < want:
+            if len(self.incoming) < 3:
                 return
-            self.received += self.incoming[:want]
-            del self.incoming[:want]
+            _seq, n = struct.unpack("<BH", self.incoming[:3])
+            if len(self.incoming) < 3 + n + 4:
+                return
+            payload = bytes(self.incoming[3:3 + n])
+            crc = struct.unpack("<I", self.incoming[3 + n:7 + n])[0]
+            del self.incoming[:7 + n]
+            if zlib.crc32(payload) != crc:
+                self.naks += 1
+                self.outgoing += b"N"
+                continue
+            self.received += payload
             self.chunks += 1
             if self.chunks == self.error_on_chunk:
                 self.outgoing += b"E"
@@ -110,6 +119,14 @@ def test_board_reports_error():
         assert "'E'" in str(e) and "chunk 2" in str(e)
     else:
         raise AssertionError("expected BootloaderError")
+
+
+def test_retry_after_bad_chunk():
+    data = os.urandom(1000)
+    board = FakeBoard()
+    send_firmware(board, data, corrupt_chunk=2, **FAST)
+    assert board.naks == 1
+    assert bytes(board.received) == data
 
 
 def test_board_never_ready():
