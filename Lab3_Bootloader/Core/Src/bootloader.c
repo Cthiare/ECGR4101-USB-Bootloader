@@ -29,9 +29,10 @@ typedef enum{ST_IDLE, ST_GOT_MAGIC, ST_GOT_LENGTH, ST_ERASING, ST_RECEIVING, ST_
 
 static volatile bl_state_t state;
 static uint32_t magic_idx;
-static uint8_t  len_bytes[4];
+static uint8_t  len_bytes[8];           // static uint8_t  len_bytes[4]; // this is original Mike's code | 4 -> 8 to add CRC
 static uint32_t len_idx;
-static uint32_t image_len;
+static uint32_t image_len; 
+static uint32_t image_crc;              // image CRC
 static uint32_t bytes_received;
 static uint32_t chunk_bytes;
 static uint32_t last_rx_tick;
@@ -121,15 +122,19 @@ void Bootloader_Process(void)
             break;
 
         case ST_GOT_MAGIC:
-            while((len_idx < 4U) && rx_pop(&b)) {
+            while((len_idx < 8U) && rx_pop(&b)) { 
                 len_bytes[len_idx++] = b;
                 last_rx_tick = HAL_GetTick();
             }
-            if (len_idx == 4U) {
+            if (len_idx == 8U) {
                 image_len = (uint32_t)len_bytes[0]
                       | ((uint32_t)len_bytes[1] << 8)
                       | ((uint32_t)len_bytes[2] << 16)
                       | ((uint32_t)len_bytes[3] << 24);
+                image_crc = (uint32_t)len_bytes[4]
+                      | ((uint32_t)len_bytes[5] << 8)
+                      | ((uint32_t)len_bytes[6] << 16)
+                      | ((uint32_t)len_bytes[7] << 24);
             state = ST_GOT_LENGTH;
             } else if (timed_out()) {
                 fail();
@@ -188,6 +193,10 @@ void Bootloader_Process(void)
                 if (bytes_received == image_len) { // pads the partial double work with 0xFF and locks
                     if (FlashIF_Finish() != HAL_OK) {
                         fail();
+                        return;
+                    }
+                    if (FlashIF_Verify(image_len, image_crc) != HAL_OK) {
+                        fail(); // CRC mismatch, app page wiped
                         return;
                     }
                     send_reply(&reply_A); // ACK for the final chunk
