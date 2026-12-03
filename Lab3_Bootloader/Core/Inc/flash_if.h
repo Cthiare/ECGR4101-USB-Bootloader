@@ -26,4 +26,7 @@ HAL_StatusTypeDef FlashIF_Finish(void);
  * On mismatch, erases the app's first page so it won't be launched. */
 HAL_StatusTypeDef FlashIF_Verify(uint32_t len, uint32_t expected_crc);
 
+/* CRC32 of any buffer, same as zlib.crc32. Used for each chunk too. */
+uint32_t FlashIF_Crc32(const uint8_t *p, uint32_t len);
+
 #endif /* FLASH_IF_H */

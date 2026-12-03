@@ -16,6 +16,12 @@ static uint8_t reply_R = 'R';
 static uint8_t reply_A = 'A';
 static uint8_t reply_D = 'D';
 static uint8_t reply_E = 'E';
+static uint8_t reply_N = 'N';
+
+// chunk frame: seq(1) | len(2, LE) | data(len) | crc32(4, LE)
+#define FRAME_HDR    3U
+#define FRAME_MAX    (FRAME_HDR + CHUNK_SIZE + 4U)
+#define FRAME_GAP_MS 300U   // a frame stalled this long is incomplete, ask again
 
 #define RX_BUF_SIZE 2048U
 #define RX_BUF_MASK (RX_BUF_SIZE - 1U)
@@ -29,13 +35,15 @@ typedef enum{ST_IDLE, ST_GOT_MAGIC, ST_GOT_LENGTH, ST_ERASING, ST_RECEIVING, ST_
 
 static volatile bl_state_t state;
 static uint32_t magic_idx;
-static uint8_t  len_bytes[8];           // static uint8_t  len_bytes[4]; // this is original Mike's code | 4 -> 8 to add CRC
+static uint8_t  len_bytes[8];           // length + CRC
 static uint32_t len_idx;
-static uint32_t image_len; 
+static uint32_t image_len;
 static uint32_t image_crc;              // image CRC
 static uint32_t bytes_received;
-static uint32_t chunk_bytes;
 static uint32_t last_rx_tick;
+static uint8_t  frame[FRAME_MAX];
+static uint32_t frame_fill;
+static uint8_t  expect_seq;
 
 static bool rx_pop(uint8_t *out) {
     uint32_t tail = rx_tail;
@@ -68,7 +76,8 @@ static void reset_state(void) {
     len_idx        = 0;
     image_len      = 0;
     bytes_received = 0;
-    chunk_bytes    = 0;
+    frame_fill     = 0;
+    expect_seq     = 0;
 }
 
 static void fail(void) {
@@ -82,8 +91,64 @@ static bool timed_out(void) {
     return (HAL_GetTick() - last_rx_tick) > RX_TIMEOUT_MS;
 }
 
+// bytes the current frame needs in total (header first, then the rest)
+static uint32_t frame_need(void) {
+    if (frame_fill < FRAME_HDR) {
+        return FRAME_HDR;
+    }
+    return FRAME_HDR + (frame[1] | ((uint32_t)frame[2] << 8)) + 4U;
+}
 
+// throw away a bad or incomplete frame and ask the PC to resend it
+static void nak(void) {
+    frame_fill = 0;
+    rx_flush();
+    send_reply(&reply_N);
+}
 
+// a full frame arrived. Returns false once the transfer is over (done or failed)
+static bool handle_frame(void) {
+    uint8_t  seq  = frame[0];
+    uint32_t len  = frame[1] | ((uint32_t)frame[2] << 8);
+    const uint8_t *data = &frame[FRAME_HDR];
+    const uint8_t *c    = &frame[FRAME_HDR + len];
+    uint32_t crc  = c[0] | ((uint32_t)c[1] << 8) | ((uint32_t)c[2] << 16) | ((uint32_t)c[3] << 24);
+
+    frame_fill = 0;
+
+    if (FlashIF_Crc32(data, len) != crc) {   // corrupted on the way
+        nak();
+        return true;
+    }
+    if ((bytes_received > 0U) && (seq == (uint8_t)(expect_seq - 1U))) {
+        send_reply(&reply_A);                // our 'A' got lost, already written
+        return true;
+    }
+    if ((seq != expect_seq) || (len > image_len - bytes_received)) {
+        fail();                              // out of order, can't recover
+        return false;
+    }
+
+    if (FlashIF_Write(data, len) != HAL_OK) {
+        fail();
+        return false;
+    }
+    bytes_received += len;
+    expect_seq++;
+
+    if (bytes_received == image_len) {
+        if ((FlashIF_Finish() != HAL_OK) || (FlashIF_Verify(image_len, image_crc) != HAL_OK)) {
+            fail();                          // bad image CRC, app page wiped
+            return false;
+        }
+        send_reply(&reply_A);
+        send_reply(&reply_D);
+        state = ST_DONE;
+        return false;
+    }
+    send_reply(&reply_A);
+    return true;
+}
 
 void Bootloader_Init(void) {
     rx_head = 0;
@@ -94,8 +159,6 @@ void Bootloader_Init(void) {
 
 void Bootloader_Process(void)
 {
-    /* TODO (Person 2): IDLE -> GOT_MAGIC -> GOT_LENGTH -> ERASING -> RECEIVING -> DONE */
-
     uint8_t b;
 
     if (rx_overflow) {
@@ -122,7 +185,7 @@ void Bootloader_Process(void)
             break;
 
         case ST_GOT_MAGIC:
-            while((len_idx < 8U) && rx_pop(&b)) { 
+            while((len_idx < 8U) && rx_pop(&b)) {
                 len_bytes[len_idx++] = b;
                 last_rx_tick = HAL_GetTick();
             }
@@ -135,7 +198,7 @@ void Bootloader_Process(void)
                       | ((uint32_t)len_bytes[5] << 8)
                       | ((uint32_t)len_bytes[6] << 16)
                       | ((uint32_t)len_bytes[7] << 24);
-            state = ST_GOT_LENGTH;
+                state = ST_GOT_LENGTH;
             } else if (timed_out()) {
                 fail();
             }
@@ -157,71 +220,48 @@ void Bootloader_Process(void)
                 break;
             }
             bytes_received = 0;
-            chunk_bytes    = 0;
+            frame_fill     = 0;
+            expect_seq     = 0;
             last_rx_tick   = HAL_GetTick();
             state          = ST_RECEIVING;
             send_reply(&reply_R);              /* PC may start sending now */
             break;
 
-        case ST_RECEIVING: {
-            uint8_t batch[64];
-            while (bytes_received < image_len) { // never read past the end of current chunk, the 'A' for each chunk goes out at exactly the right moment
-                uint32_t want = image_len - bytes_received;
-                if (want > (CHUNK_SIZE - chunk_bytes)) {
-                    want = CHUNK_SIZE - chunk_bytes;
-                }
-                if (want > sizeof(batch)) {
-                    want = sizeof(batch);
-                }
-
-                uint32_t n = 0;
-                while ((n < want) && rx_pop(&batch[n])) {
-                    n++;
-                }
-                if (n == 0U) {
-                    break; // nothing buffered yet
-                }
+        case ST_RECEIVING:
+            while (rx_pop(&b)) {
                 last_rx_tick = HAL_GetTick();
+                frame[frame_fill++] = b;
 
-                if (FlashIF_Write(batch, n) != HAL_OK) {
-                    fail();
-                    return;
+                if (frame_fill == FRAME_HDR) {
+                    uint32_t len = frame[1] | ((uint32_t)frame[2] << 8);
+                    if ((len == 0U) || (len > CHUNK_SIZE)) {
+                        nak();               // garbage header
+                        break;
+                    }
                 }
-                bytes_received += n;
-                chunk_bytes += n;
-
-                if (bytes_received == image_len) { // pads the partial double work with 0xFF and locks
-                    if (FlashIF_Finish() != HAL_OK) {
-                        fail();
+                if ((frame_fill >= FRAME_HDR) && (frame_fill == frame_need())) {
+                    if (!handle_frame()) {
                         return;
                     }
-                    if (FlashIF_Verify(image_len, image_crc) != HAL_OK) {
-                        fail(); // CRC mismatch, app page wiped
-                        return;
-                    }
-                    send_reply(&reply_A); // ACK for the final chunk
-                    send_reply(&reply_D);
-                    state = ST_DONE;
-                    return;
-                }
-                if (chunk_bytes == CHUNK_SIZE) {
-                    chunk_bytes = 0;
-                    send_reply(&reply_A);
+                    break;                   // one frame per pass
                 }
             }
-            if (timed_out()) {
-                fail();
+            if (state == ST_RECEIVING) {
+                if ((frame_fill > 0U) && ((HAL_GetTick() - last_rx_tick) > FRAME_GAP_MS)) {
+                    nak();                   // part of the frame went missing
+                } else if (timed_out()) {
+                    fail();
+                }
             }
             break;
-        }
+
         default:
-        reset_state();
-        break;
-    }    
+            reset_state();
+            break;
+    }
 }
 
 void Bootloader_RxBytes(const uint8_t *data, uint32_t len) {
-    /* TODO (Person 2): push bytes into ring buffer */
     for (uint32_t i = 0; i < len; i++) {
         uint32_t head = rx_head;
         if ((head - rx_tail) >= RX_BUF_SIZE) {
